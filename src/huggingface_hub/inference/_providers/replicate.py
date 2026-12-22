@@ -1,23 +1,24 @@
+import time
 from typing import Any
+from urllib.parse import urlparse
 
 from huggingface_hub.hf_api import InferenceProviderMapping
 from huggingface_hub.inference._common import RequestParameters, _as_dict, _as_url
 from huggingface_hub.inference._providers._common import TaskProviderHelper, filter_none
-from huggingface_hub.utils import get_session
+from huggingface_hub.utils import get_session, hf_raise_for_status
+from huggingface_hub.utils.logging import get_logger
 
+
+logger = get_logger(__name__)
 
 _PROVIDER = "replicate"
 _BASE_URL = "https://api.replicate.com"
+_POLLING_INTERVAL = 0.5
 
 
 class ReplicateTask(TaskProviderHelper):
     def __init__(self, task: str):
         super().__init__(provider=_PROVIDER, base_url=_BASE_URL, task=task)
-
-    def _prepare_headers(self, headers: dict, api_key: str) -> dict[str, Any]:
-        headers = super()._prepare_headers(headers, api_key)
-        headers["Prefer"] = "wait"
-        return headers
 
     def _prepare_route(self, mapped_model: str, api_key: str) -> str:
         if ":" in mapped_model:
@@ -34,16 +35,81 @@ class ReplicateTask(TaskProviderHelper):
             payload["version"] = version
         return payload
 
+    def _poll_until_done(
+        self, response_dict: dict[str, Any], request_params: RequestParameters | None
+    ) -> dict[str, Any]:
+        status = response_dict.get("status")
+        match status:
+            case "succeeded":
+                return response_dict
+            case "failed" | "canceled" | "aborted":
+                error = response_dict.get("error")
+                raise ValueError(
+                    f"Replicate prediction {status}: {error}" if error else f"Replicate prediction {status}"
+                )
+            case None:
+                if response_dict.get("output") is not None:
+                    return response_dict
+                raise ValueError(
+                    f"Received malformed response from Replicate API for model {response_dict.get('model')}: missing status and output."
+                )
+            case "starting" | "processing" | "queued":
+                pass
+            case _:
+                raise ValueError(f"Unknown Replicate prediction status: {status}")
+
+        if request_params is None:
+            raise ValueError("A `RequestParameters` object should be provided to poll Replicate predictions.")
+
+        result_url = (response_dict.get("urls") or {}).get("get")
+        if isinstance(result_url, str):
+            poll_path = urlparse(result_url).path
+        elif isinstance(response_dict.get("id"), str):
+            poll_path = f"/v1/predictions/{response_dict['id']}"
+        else:
+            raise ValueError("No polling URL found in Replicate response.")
+
+        parsed_url = urlparse(request_params.url)
+        if parsed_url.netloc == "router.huggingface.co":
+            base_url = f"{parsed_url.scheme}://{parsed_url.netloc}/replicate"
+        else:
+            base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
+        poll_url = f"{base_url}{poll_path}"
+        poll_headers = {k: v for k, v in request_params.headers.items() if k.lower() != "content-type"}
+
+        logger.info("Processing Replicate prediction, polling for results...")
+
+        while True:
+            time.sleep(_POLLING_INTERVAL)
+            poll_response = get_session().get(poll_url, headers=poll_headers)
+            hf_raise_for_status(poll_response)
+            prediction = poll_response.json()
+
+            match prediction.get("status"):
+                case "succeeded":
+                    return prediction
+                case "failed" | "canceled" | "aborted":
+                    error = prediction.get("error")
+                    pred_status = prediction["status"]
+                    raise ValueError(
+                        f"Replicate prediction {pred_status}: {error}"
+                        if error
+                        else f"Replicate prediction {pred_status}"
+                    )
+                case "starting" | "processing" | "queued":
+                    continue
+                case unknown:
+                    raise ValueError(f"Unknown Replicate prediction status: {unknown}")
+
     def get_response(self, response: bytes | dict, request_params: RequestParameters | None = None) -> Any:
-        response_dict = _as_dict(response)
-        if response_dict.get("output") is None:
-            raise TimeoutError(
-                f"Inference request timed out after 60 seconds. No output generated for model {response_dict.get('model')}"
-                "The model might be in cold state or starting up. Please try again later."
-            )
-        output_url = (
-            response_dict["output"] if isinstance(response_dict["output"], str) else response_dict["output"][0]
-        )
+        response_dict = self._poll_until_done(_as_dict(response), request_params)
+        output = response_dict.get("output")
+        if isinstance(output, str):
+            output_url = output
+        elif isinstance(output, list) and output and isinstance(output[0], str):
+            output_url = output[0]
+        else:
+            raise ValueError(f"No output URL in Replicate response for model {response_dict.get('model')}")
         return get_session().get(output_url).content
 
 
@@ -98,7 +164,7 @@ class ReplicateAutomaticSpeechRecognitionTask(ReplicateTask):
         return payload
 
     def get_response(self, response: bytes | dict, request_params: RequestParameters | None = None) -> Any:
-        response_dict = _as_dict(response)
+        response_dict = self._poll_until_done(_as_dict(response), request_params)
         output = response_dict.get("output")
 
         if isinstance(output, str):
@@ -159,4 +225,17 @@ class ReplicateImageToImageTask(ReplicateTask):
         if ":" in mapped_model:
             version = mapped_model.split(":", 1)[1]
             payload["version"] = version
+        return payload
+
+
+class ReplicateImageToVideoTask(ReplicateImageToImageTask):
+    def __init__(self):
+        ReplicateTask.__init__(self, "image-to-video")
+
+    def _prepare_payload_as_dict(
+        self, inputs: Any, parameters: dict, provider_mapping_info: InferenceProviderMapping
+    ) -> dict | None:
+        payload = super()._prepare_payload_as_dict(inputs, parameters, provider_mapping_info)
+        if payload is not None and "input" in payload:
+            payload["input"].setdefault("first_frame_image", payload["input"]["image"])
         return payload

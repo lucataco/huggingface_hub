@@ -27,6 +27,7 @@ from .openai import OpenAIConversationalTask
 from .replicate import (
     ReplicateAutomaticSpeechRecognitionTask,
     ReplicateImageToImageTask,
+    ReplicateImageToVideoTask,
     ReplicateTask,
     ReplicateTextToImageTask,
     ReplicateTextToSpeechTask,
@@ -104,6 +105,7 @@ PROVIDERS: dict[PROVIDER_T, dict[str, TaskProviderHelper]] = {
     "replicate": {
         "automatic-speech-recognition": ReplicateAutomaticSpeechRecognitionTask(),
         "image-to-image": ReplicateImageToImageTask(),
+        "image-to-video": ReplicateImageToVideoTask(),
         "text-to-image": ReplicateTextToImageTask(),
         "text-to-speech": ReplicateTextToSpeechTask(),
         "text-to-video": ReplicateTask("text-to-video"),

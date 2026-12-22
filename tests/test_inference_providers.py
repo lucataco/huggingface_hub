@@ -41,6 +41,7 @@ from huggingface_hub.inference._providers.openai import OpenAIConversationalTask
 from huggingface_hub.inference._providers.replicate import (
     ReplicateAutomaticSpeechRecognitionTask,
     ReplicateImageToImageTask,
+    ReplicateImageToVideoTask,
     ReplicateTask,
     ReplicateTextToSpeechTask,
 )
@@ -1269,8 +1270,8 @@ class TestReplicateProvider:
     def test_prepare_headers(self):
         helper = ReplicateTask("text-to-image")
         headers = helper._prepare_headers({}, "my_replicate_key")
-        headers["Prefer"] == "wait"
-        headers["authorization"] == "Bearer my_replicate_key"
+        assert "Prefer" not in headers
+        assert headers["authorization"] == "Bearer my_replicate_key"
 
     def test_prepare_route(self):
         helper = ReplicateTask("text-to-image")
@@ -1335,10 +1336,10 @@ class TestReplicateProvider:
             "version": "f559560eb822dc509045f3921a1921234918b91739db4bf3daab2169b71c7a13",
         }
 
-    def test_get_response_timeout(self):
+    def test_get_response_malformed(self):
         helper = ReplicateTask("text-to-image")
-        with pytest.raises(TimeoutError, match="Inference request timed out after 60 seconds."):
-            helper.get_response({"model": "black-forest-labs/FLUX.1-schnell"})  # no 'output' key
+        with pytest.raises(ValueError, match="missing status and output"):
+            helper.get_response({"model": "black-forest-labs/FLUX.1-schnell"})
 
     def test_get_response_single_output(self, mocker):
         helper = ReplicateTask("text-to-image")
@@ -1346,6 +1347,189 @@ class TestReplicateProvider:
         response = helper.get_response({"output": "https://example.com/image.jpg"})
         mock.return_value.get.assert_called_once_with("https://example.com/image.jpg")
         assert response == mock.return_value.get.return_value.content
+
+    def test_get_response_polling_via_hf_router(self, mocker):
+        helper = ReplicateTask("text-to-video")
+        mocker.patch("huggingface_hub.inference._providers.replicate.time.sleep")
+        mock_session = mocker.patch("huggingface_hub.inference._providers.replicate.get_session")
+
+        processing_resp = MagicMock(status_code=200)
+        processing_resp.json.return_value = {"id": "pred123", "status": "processing"}
+
+        succeeded_resp = MagicMock(status_code=200)
+        succeeded_resp.json.return_value = {
+            "id": "pred123",
+            "status": "succeeded",
+            "output": "https://replicate.delivery/video.mp4",
+        }
+
+        media_resp = MagicMock(content=b"video-bytes")
+        mock_session.return_value.get.side_effect = [processing_resp, succeeded_resp, media_resp]
+
+        request_params = RequestParameters(
+            url="https://router.huggingface.co/replicate/v1/models/lightricks/ltx-2.3-fast/predictions",
+            task="text-to-video",
+            model="Lightricks/LTX-2.3",
+            json={"input": {"prompt": "ocean waves"}},
+            data=None,
+            headers={
+                "authorization": "Bearer hf_test_token",
+                "content-type": "application/json",
+                "x-hf-bill-to": "my-org",
+            },
+        )
+
+        result = helper.get_response(
+            {
+                "id": "pred123",
+                "status": "starting",
+                "urls": {"get": "https://api.replicate.com/v1/predictions/pred123"},
+            },
+            request_params=request_params,
+        )
+
+        assert result == b"video-bytes"
+        expected_poll_url = "https://router.huggingface.co/replicate/v1/predictions/pred123"
+        expected_poll_headers = {
+            "authorization": "Bearer hf_test_token",
+            "x-hf-bill-to": "my-org",
+        }
+        assert mock_session.return_value.get.call_args_list == [
+            mocker.call(expected_poll_url, headers=expected_poll_headers),
+            mocker.call(expected_poll_url, headers=expected_poll_headers),
+            mocker.call("https://replicate.delivery/video.mp4"),
+        ]
+
+    def test_get_response_polling_direct(self, mocker):
+        helper = ReplicateTask("text-to-video")
+        mocker.patch("huggingface_hub.inference._providers.replicate.time.sleep")
+        mock_session = mocker.patch("huggingface_hub.inference._providers.replicate.get_session")
+
+        succeeded_resp = MagicMock(status_code=200)
+        succeeded_resp.json.return_value = {
+            "id": "pred456",
+            "status": "succeeded",
+            "output": ["https://replicate.delivery/out.mp4"],
+        }
+        media_resp = MagicMock(content=b"mp4-bytes")
+        mock_session.return_value.get.side_effect = [succeeded_resp, media_resp]
+
+        request_params = RequestParameters(
+            url="https://api.replicate.com/v1/models/lightricks/ltx-2.3-fast/predictions",
+            task="text-to-video",
+            model="Lightricks/LTX-2.3",
+            json={"input": {"prompt": "clouds"}},
+            data=None,
+            headers={"authorization": "Bearer r8_direct_key"},
+        )
+
+        result = helper.get_response(
+            {"id": "pred456", "status": "queued"},
+            request_params=request_params,
+        )
+
+        assert result == b"mp4-bytes"
+        assert mock_session.return_value.get.call_args_list == [
+            mocker.call(
+                "https://api.replicate.com/v1/predictions/pred456",
+                headers={"authorization": "Bearer r8_direct_key"},
+            ),
+            mocker.call("https://replicate.delivery/out.mp4"),
+        ]
+
+    @pytest.mark.parametrize("terminal_status", ["failed", "canceled", "aborted"])
+    def test_get_response_polling_terminal_error(self, mocker, terminal_status):
+        helper = ReplicateTask("text-to-video")
+        mocker.patch("huggingface_hub.inference._providers.replicate.time.sleep")
+        mock_session = mocker.patch("huggingface_hub.inference._providers.replicate.get_session")
+
+        failed_resp = MagicMock(status_code=200)
+        failed_resp.json.return_value = {
+            "id": "pred789",
+            "status": terminal_status,
+            "error": "out of memory",
+        }
+        mock_session.return_value.get.return_value = failed_resp
+
+        request_params = RequestParameters(
+            url="https://router.huggingface.co/replicate/v1/models/lightricks/ltx-2.3-fast/predictions",
+            task="text-to-video",
+            model="Lightricks/LTX-2.3",
+            json={},
+            data=None,
+            headers={"authorization": "Bearer hf_test_token"},
+        )
+
+        with pytest.raises(ValueError, match=f"Replicate prediction {terminal_status}: out of memory"):
+            helper.get_response(
+                {
+                    "id": "pred789",
+                    "status": "starting",
+                    "urls": {"get": "https://api.replicate.com/v1/predictions/pred789"},
+                },
+                request_params=request_params,
+            )
+
+    def test_automatic_speech_recognition_polling(self, mocker):
+        helper = ReplicateAutomaticSpeechRecognitionTask()
+        mocker.patch("huggingface_hub.inference._providers.replicate.time.sleep")
+        mock_session = mocker.patch("huggingface_hub.inference._providers.replicate.get_session")
+
+        succeeded_resp = MagicMock(status_code=200)
+        succeeded_resp.json.return_value = {
+            "id": "asr123",
+            "status": "succeeded",
+            "output": {"transcription": "hello from async"},
+        }
+        mock_session.return_value.get.return_value = succeeded_resp
+
+        request_params = RequestParameters(
+            url="https://router.huggingface.co/replicate/v1/models/openai/whisper/predictions",
+            task="automatic-speech-recognition",
+            model="openai/whisper-large-v3",
+            json={},
+            data=None,
+            headers={"authorization": "Bearer hf_test_token"},
+        )
+
+        result = helper.get_response(
+            {
+                "id": "asr123",
+                "status": "starting",
+                "urls": {"get": "https://api.replicate.com/v1/predictions/asr123"},
+            },
+            request_params=request_params,
+        )
+        assert result == {"text": "hello from async"}
+
+    def test_image_to_video_payload(self):
+        helper = get_provider_helper("replicate", task="image-to-video", model="Lightricks/LTX-2.3")
+        assert isinstance(helper, ReplicateImageToVideoTask)
+        dummy_image = b"dummy image data"
+        encoded_image = base64.b64encode(dummy_image).decode("utf-8")
+        image_uri = f"data:image/jpeg;base64,{encoded_image}"
+
+        payload = helper._prepare_payload_as_dict(
+            dummy_image,
+            {"prompt": "camera pans right"},
+            InferenceProviderMapping(
+                provider="replicate",
+                hf_model_id="Lightricks/LTX-2.3",
+                providerId="lightricks/ltx-2.3-fast",
+                task="image-to-video",
+                status="live",
+            ),
+        )
+        assert payload == {
+            "input": {
+                "image": image_uri,
+                "images": [image_uri],
+                "input_image": image_uri,
+                "input_images": [image_uri],
+                "first_frame_image": image_uri,
+                "prompt": "camera pans right",
+            },
+        }
 
     def test_image_to_image_payload(self):
         helper = ReplicateImageToImageTask()

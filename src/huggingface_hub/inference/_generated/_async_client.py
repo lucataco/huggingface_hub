@@ -2890,7 +2890,7 @@ class AsyncInferenceClient:
             api_key=self.token,
         )
         response = await self._inner_post(request_parameters)
-        response = await asyncio.to_thread(provider_helper.get_response, response)
+        response = await asyncio.to_thread(provider_helper.get_response, response, request_parameters)
         return response
 
     async def token_classification(
